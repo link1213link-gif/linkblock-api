@@ -2,17 +2,20 @@ const express = require("express");
 const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const { Pool } = require("pg");
+const sgMail = require("@sendgrid/mail");
 
 const app = express();
-app.use(express.json({ type: "*/*" })); // webhook Content-Type対策
+app.use(express.json({ type: "*/*" }));
 
 const PORT = process.env.PORT || 10000;
 const JWT_SECRET = process.env.JWT_SECRET || "CHANGE_ME";
 const DATABASE_URL = process.env.DATABASE_URL;
 
-if (!DATABASE_URL) {
-  console.error("Missing DATABASE_URL env var");
-}
+const SENDGRID_API_KEY = process.env.SENDGRID_API_KEY;
+const MAIL_FROM = process.env.MAIL_FROM;
+const MAIL_FROM_NAME = process.env.MAIL_FROM_NAME || "LinkBlock";
+
+if (SENDGRID_API_KEY) sgMail.setApiKey(SENDGRID_API_KEY);
 
 const pool = new Pool({
   connectionString: DATABASE_URL,
@@ -22,7 +25,7 @@ const pool = new Pool({
 });
 
 function generateSerial() {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // O0I1除外
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const chunk = (n) =>
     Array.from(crypto.randomBytes(n))
       .map((b) => alphabet[b % alphabet.length])
@@ -46,17 +49,37 @@ ensureSchema()
   .then(() => console.log("DB schema OK"))
   .catch((e) => console.error("DB schema error:", e));
 
+async function sendSerialMail(to, serial, periodEndIso) {
+  if (!SENDGRID_API_KEY || !MAIL_FROM) {
+    console.log("Mail not configured. Skip sending mail.");
+    return;
+  }
+  const msg = {
+    to,
+    from: { email: MAIL_FROM, name: MAIL_FROM_NAME },
+    subject: "【LinkBlock】シリアルコードのご案内",
+    text:
+`ご購入ありがとうございます。
+
+あなたのシリアルコード：
+${serial}
+
+有効期限：
+${periodEndIso}
+
+アプリの初回起動で上記シリアルを入力してください。`,
+  };
+  await sgMail.send(msg);
+  console.log("serial mail sent to:", to);
+}
+
 app.get("/", (req, res) => res.send("LinkBlock API is running"));
 
-/**
- * Shopify webhook（支払い完了）
- */
 app.post("/shopify/paid", async (req, res) => {
   try {
     const order = req.body;
     console.log("Shopify webhook received. order_id:", order?.id, "email:", order?.email);
 
-    // 同じ注文が複数回来ても重複発行しない
     const existing = await pool.query(
       `select serial from licenses where order_id=$1 limit 1`,
       [order.id]
@@ -76,6 +99,10 @@ app.post("/shopify/paid", async (req, res) => {
     );
 
     console.log("generated+saved serial:", serial, "period_end:", periodEnd.toISOString());
+
+    // ★ここでメール送信
+    await sendSerialMail(order.email, serial, periodEnd.toISOString());
+
     return res.status(200).send("OK");
   } catch (e) {
     console.error("webhook error:", e);
@@ -83,9 +110,6 @@ app.post("/shopify/paid", async (req, res) => {
   }
 });
 
-/**
- * Android：シリアル入力 → トークン発行
- */
 app.post("/api/v1/activate", async (req, res) => {
   try {
     const { serial } = req.body || {};
@@ -111,9 +135,6 @@ app.post("/api/v1/activate", async (req, res) => {
   }
 });
 
-/**
- * Android：起動時チェック（トークン）
- */
 app.get("/api/v1/me", async (req, res) => {
   try {
     const auth = req.headers.authorization || "";
